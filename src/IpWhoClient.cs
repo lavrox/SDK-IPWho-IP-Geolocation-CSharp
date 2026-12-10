@@ -8,7 +8,7 @@
 // Usage:
 //   var client = new IpWhoClient("sk.xxxx");
 //   var resp = await client.LookupAsync("8.8.8.8");
-//   Console.WriteLine(resp.Data.GeoLocation?.City);
+//   Console.WriteLine(resp.Data?.GeoLocation?.City);
 
 using System;
 using System.Collections.Generic;
@@ -89,6 +89,11 @@ namespace IPWho
 
         [JsonPropertyName("message")]
         public string? Message { get; set; }
+
+        /// <summary>The API error code for a failed result, if present.</summary>
+        [JsonPropertyName("error")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Error { get; set; }
     }
 
     /// <summary>
@@ -379,26 +384,50 @@ namespace IPWho
             ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
             using var document = JsonDocument.ParseValue(ref reader);
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+                throw new JsonException("Bulk responseArray must be an array.");
+
             var rows = new List<IpGeoResponse>();
             foreach (var row in document.RootElement.EnumerateArray())
             {
-                if (row.TryGetProperty("data", out _))
-                {
-                    rows.Add(row.Deserialize<IpGeoResponse>(options)!);
-                    continue;
-                }
+                var result = row.Deserialize<IpGeoResponse>(options)
+                    ?? throw new JsonException("Bulk rows must be objects.");
 
-                rows.Add(new IpGeoResponse
+                if (!TryGetProperty(row, "data", options, out _))
                 {
-                    Success = row.TryGetProperty("success", out var success)
-                        && success.ValueKind == JsonValueKind.True,
-                    Message = row.TryGetProperty("message", out var message)
-                        ? message.GetString()
-                        : null,
-                    Data = row.Deserialize<GeoData>(options)
-                });
+                    result.Data = result.Success
+                        ? row.Deserialize<GeoData>(options)
+                        : new GeoData();
+
+                    if (!result.Success && TryGetProperty(row, "ip", options, out var ip)
+                        && ip.ValueKind == JsonValueKind.String)
+                    {
+                        result.Data!.Ip = ip.GetString()!;
+                    }
+                }
+                rows.Add(result);
             }
             return rows;
+        }
+
+        private static bool TryGetProperty(
+            JsonElement row, string name, JsonSerializerOptions options, out JsonElement value)
+        {
+            if (row.TryGetProperty(name, out value))
+                return true;
+
+            if (options.PropertyNameCaseInsensitive)
+            {
+                foreach (var property in row.EnumerateObject())
+                {
+                    if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        value = property.Value;
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         public override void Write(
@@ -409,7 +438,7 @@ namespace IPWho
     }
 
     /// <summary>
-    /// Error payload returned on non-200 responses.
+    /// Error payload returned by the API.
     /// </summary>
     public class ErrorResponse
     {
@@ -419,7 +448,7 @@ namespace IPWho
         [JsonPropertyName("message")]
         public string? Message { get; set; }
 
-        /// <summary>Error code, for example invalid_api_key. Auth errors send this and no message.</summary>
+        /// <summary>API error code, for example invalid_api_key.</summary>
         [JsonPropertyName("error")]
         public string? Error { get; set; }
     }
@@ -452,7 +481,7 @@ namespace IPWho
         /// </summary>
         /// <param name="apiKey">Your IPWho API key (required).</param>
         /// <param name="baseUrl">Override the API base URL (default https://api.ipwho.org).</param>
-        /// <param name="httpClient">Optional pre-configured HttpClient (a default is created if null).</param>
+        /// <param name="httpClient">Optional pre-configured HttpClient. The SDK disposes this client when disposed.</param>
         public IpWhoClient(string apiKey, string? baseUrl = null, HttpClient? httpClient = null)
         {
             if (string.IsNullOrWhiteSpace(apiKey))
@@ -496,7 +525,7 @@ namespace IPWho
             CancellationToken cancellationToken = default)
         {
             var url = BuildUrl($"/ip/{ip}", format, fields);
-            return await ExecuteAsync(url, cancellationToken).ConfigureAwait(false);
+            return await ExecuteAsync(url, format, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -512,7 +541,7 @@ namespace IPWho
             CancellationToken cancellationToken = default)
         {
             var url = BuildUrl("/me", format, fields);
-            return await ExecuteAsync(url, cancellationToken).ConfigureAwait(false);
+            return await ExecuteAsync(url, format, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -521,8 +550,8 @@ namespace IPWho
         /// <param name="ips">List of IPv4 or IPv6 addresses.</param>
         /// <param name="cancellationToken">Optional cancellation token.</param>
         /// <returns>
-        /// List of IpGeoResponse, one per IP in the same order. Check each row's Success.
-        /// A failed row has a Message, and its Data holds only the Ip.
+        /// Results in the order returned by the service. Check each row's Success.
+        /// A failed row may include a Message and an Error code.
         /// </returns>
         public async Task<List<IpGeoResponse>> BulkAsync(
             List<string> ips,
@@ -535,17 +564,23 @@ namespace IPWho
             var url = BuildUrl($"/bulk/{bulkParam}", null, null);
 
             using var response = await SendAsync(url, cancellationToken).ConfigureAwait(false);
-            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             var statusCode = (int)response.StatusCode;
 
             if (statusCode != 200)
                 throw MapError(statusCode, body);
 
-            var bulkResp = JsonSerializer.Deserialize<BulkResponse>(body, _jsonOptions);
+            var bulkResp = DeserializeResponse<BulkResponse>(body, statusCode);
             if (bulkResp == null || !bulkResp.Success)
-                throw new IpWhoException(statusCode, "API returned success=false for bulk request");
+                throw MapError(statusCode, body, "API returned success=false for bulk request");
             if (bulkResp.Data?.ResponseArray == null)
                 throw new IpWhoException(statusCode, "Bulk response data is null");
+
+            foreach (var row in bulkResp.Data.ResponseArray)
+            {
+                row.Message = Redact(row.Message);
+                row.Error = Redact(row.Error);
+            }
 
             return bulkResp.Data.ResponseArray;
         }
@@ -577,29 +612,18 @@ namespace IPWho
             return await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
         }
 
-        private async Task<IpGeoResponse> ExecuteAsync(string url, CancellationToken ct)
+        private async Task<IpGeoResponse> ExecuteAsync(string url, string? format, CancellationToken ct)
         {
             using var response = await SendAsync(url, ct).ConfigureAwait(false);
-            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             var statusCode = (int)response.StatusCode;
 
             if (statusCode != 200)
                 throw MapError(statusCode, body);
 
-            // Non-JSON formats
-            var isJson = true;
-            var uri = new Uri(url);
-            var qs = uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries);
-            foreach (var pair in qs)
-            {
-                var kv = pair.Split('=', 2);
-                if (kv.Length == 2 && kv[0] == "format" && kv[1] != "json")
-                {
-                    isJson = false;
-                    break;
-                }
-            }
-            if (!isJson)
+            // The API can return a JSON envelope even when a caller requests CSV or XML.
+            if (!string.IsNullOrEmpty(format) && !string.Equals(format, "json", StringComparison.OrdinalIgnoreCase)
+                && !body.AsSpan().TrimStart().StartsWith("{", StringComparison.Ordinal))
             {
                 return new IpGeoResponse
                 {
@@ -608,33 +632,53 @@ namespace IPWho
                 };
             }
 
-            var resp = JsonSerializer.Deserialize<IpGeoResponse>(body, _jsonOptions);
+            var resp = DeserializeResponse<IpGeoResponse>(body, statusCode);
             if (resp == null)
                 throw new IpWhoException(statusCode, "Failed to parse response");
 
             if (!resp.Success)
-                throw new IpWhoException(statusCode, resp.Message ?? "API returned success=false");
+                throw CreateApiException(statusCode, resp.Message, resp.Error, "API returned success=false");
 
+            resp.Message = Redact(resp.Message);
+            resp.Error = Redact(resp.Error);
             return resp;
         }
 
-        private static IpWhoException MapError(int statusCode, string body)
+        private T? DeserializeResponse<T>(string body, int statusCode) where T : class
         {
-            string message = $"HTTP {statusCode}";
-            if (!string.IsNullOrEmpty(body))
+            try
             {
-                try
-                {
-                    var err = JsonSerializer.Deserialize<ErrorResponse>(body,
-                        new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                    if ((err?.Message ?? err?.Error) is { } detail)
-                        message = detail;
-                }
-                catch
-                {
-                    message = body;
-                }
+                return JsonSerializer.Deserialize<T>(body, _jsonOptions);
             }
+            catch (JsonException)
+            {
+                // JSON parser details can contain server-controlled property names.
+                throw new IpWhoException(statusCode, "Invalid JSON response from IPWho");
+            }
+        }
+
+        private IpWhoException MapError(int statusCode, string body, string? fallback = null)
+        {
+            ErrorResponse? error = null;
+            try
+            {
+                error = JsonSerializer.Deserialize<ErrorResponse>(body, _jsonOptions);
+            }
+            catch (JsonException)
+            {
+                // A proxy or server can echo credentials in an unstructured error body.
+            }
+
+            return CreateApiException(statusCode, error?.Message, error?.Error, fallback ?? $"HTTP {statusCode}");
+        }
+
+        private IpWhoException CreateApiException(int statusCode, string? message, string? code, string fallback)
+        {
+            var detail = string.IsNullOrWhiteSpace(message) ? null : message;
+            if (!string.IsNullOrWhiteSpace(code) && !string.Equals(code, detail, StringComparison.Ordinal))
+                detail = detail == null ? code : $"{code}: {detail}";
+
+            message = Redact(detail) ?? fallback;
 
             return statusCode switch
             {
@@ -644,9 +688,15 @@ namespace IPWho
             };
         }
 
+        private string? Redact(string? value)
+        {
+            return value?.Replace(Uri.EscapeDataString(_apiKey), "[REDACTED]", StringComparison.Ordinal)
+                .Replace(_apiKey, "[REDACTED]", StringComparison.Ordinal);
+        }
+
         public void Dispose()
         {
-            _httpClient?.Dispose();
+            _httpClient.Dispose();
         }
     }
 }

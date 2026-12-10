@@ -15,18 +15,24 @@ Open a free [Lavrox](https://lavrox.com) account to get an API key for [IPWho](h
 
 ## Installation
 
+Once the package is published to NuGet:
+
 ```bash
 dotnet add package IPWho.Sdk
 ```
+
+Until publication, use a project reference to `IPWho.Sdk.csproj` from this repository.
 
 Targets .NET 8. No NuGet dependencies. Namespace: `IPWho`.
 
 ## Quick Start
 
 ```csharp
+using System;
+using System.Collections.Generic;
 using IPWho;
 
-var client = new IpWhoClient(Environment.GetEnvironmentVariable("IPWHO_API_KEY")!);
+using var client = new IpWhoClient(Environment.GetEnvironmentVariable("IPWHO_API_KEY")!);
 
 var resp = await client.LookupAsync("8.8.8.8");   // GET /ip/{ip}
 var me = await client.MeAsync();                  // GET /me
@@ -37,6 +43,7 @@ var bulk = await client.BulkAsync(new List<string> { "8.8.8.8", "1.1.1.1" });
 IpGeoResponse
 ├── Success
 ├── Message
+├── Error
 └── Data  GeoData
     ├── Ip
     ├── GeoLocation
@@ -48,62 +55,61 @@ IpGeoResponse
     └── UserAgent
 ```
 
-`BulkAsync` returns `List<IpGeoResponse>` (not a wrapper), one per address. Check each row's `Success`. A failed row has a `Message`, and its `Data` holds only the `Ip`.
+`BulkAsync` returns `List<IpGeoResponse>` in the order received from the service. Check each row's `Success`, `Message`, and optional `Error` code. A failed flat row carries the IP in `Data.Ip` when supplied. A legacy nested row may have null `Data`.
 
 The client sends your API key in the `Authorization` header, so it isn't part of the request URL.
 
 ## Reading the full response (8.8.8.8)
 
-Live [IPWho](https://www.ipwho.org) values: United States, ASN 15169, America/Chicago, dial code +1.
+Example values include United States, ASN 15169, America/Chicago, and dial code +1. Fields can be absent or null.
 
 ```csharp
-var data = (await client.LookupAsync("8.8.8.8")).Data!;
-Console.WriteLine(data.Ip); // 8.8.8.8
+var data = (await client.LookupAsync("8.8.8.8")).Data;
+Console.WriteLine(data?.Ip); // 8.8.8.8
 
-var geo = data.GeoLocation!;
-Console.WriteLine(geo.Country);       // United States
-Console.WriteLine(geo.CountryCode);   // US
-Console.WriteLine(geo.Continent);
-Console.WriteLine(geo.ContinentCode);
-Console.WriteLine(geo.Capital);
-Console.WriteLine(geo.Region);
-Console.WriteLine(geo.RegionCode);
-Console.WriteLine(geo.City);
-Console.WriteLine(geo.PostalCode);
-Console.WriteLine(geo.DialCode);      // +1
-Console.WriteLine(geo.IsInEu);
-Console.WriteLine(geo.Latitude);
-Console.WriteLine(geo.Longitude);
-Console.WriteLine(geo.AccuracyRadius);
+var geo = data?.GeoLocation;
+Console.WriteLine(geo?.Country);       // United States
+Console.WriteLine(geo?.CountryCode);   // US
+Console.WriteLine(geo?.Continent);
+Console.WriteLine(geo?.ContinentCode);
+Console.WriteLine(geo?.Capital);
+Console.WriteLine(geo?.Region);
+Console.WriteLine(geo?.RegionCode);
+Console.WriteLine(geo?.City);
+Console.WriteLine(geo?.PostalCode);
+Console.WriteLine(geo?.DialCode);      // +1
+Console.WriteLine(geo?.IsInEu);
+Console.WriteLine(geo?.Latitude);
+Console.WriteLine(geo?.Longitude);
+Console.WriteLine(geo?.AccuracyRadius);
 
-var tz = data.Timezone!;
-Console.WriteLine(tz.TimeZone); // America/Chicago
-Console.WriteLine(tz.Abbr);
-Console.WriteLine(tz.Offset);
-Console.WriteLine(tz.IsDst);
-Console.WriteLine(tz.Utc);
-Console.WriteLine(tz.CurrentTime);
+var tz = data?.Timezone;
+Console.WriteLine(tz?.TimeZone); // America/Chicago
+Console.WriteLine(tz?.Abbr);
+Console.WriteLine(tz?.Offset);
+Console.WriteLine(tz?.IsDst);
+Console.WriteLine(tz?.Utc);
+Console.WriteLine(tz?.CurrentTime);
 
-Console.WriteLine(data.Flag!.FlagIcon);    // 🇺🇸
-Console.WriteLine(data.Flag.FlagUnicode);  // U+1F1FA U+1F1F8
+Console.WriteLine(data?.Flag?.FlagIcon);    // 🇺🇸
+Console.WriteLine(data?.Flag?.FlagUnicode);  // U+1F1FA U+1F1F8
 
-Console.WriteLine(data.Currency?.Code);
-Console.WriteLine(data.Currency?.NamePlural); // US dollars
+Console.WriteLine(data?.Currency?.Code);
+Console.WriteLine(data?.Currency?.NamePlural); // US dollars
 
-var conn = data.Connection!;
-Console.WriteLine(conn.AsnNumber);      // 15169
-Console.WriteLine(conn.AsnOrg);         // Google LLC
-Console.WriteLine(conn.Isp);
-Console.WriteLine(conn.Org);
-Console.WriteLine(conn.Domain);
-Console.WriteLine(conn.ConnectionType); // Corporate
+var conn = data?.Connection;
+Console.WriteLine(conn?.AsnNumber);      // 15169
+Console.WriteLine(conn?.AsnOrg);         // Google LLC
+Console.WriteLine(conn?.Isp);
+Console.WriteLine(conn?.Org);
+Console.WriteLine(conn?.Domain);
+Console.WriteLine(conn?.ConnectionType); // Corporate
 
-Console.WriteLine(data.Security!.IsVpn);
-Console.WriteLine(data.Security.IsTor);
-Console.WriteLine(data.Security.IsThreat);
+Console.WriteLine(data?.Security?.IsVpn);
+Console.WriteLine(data?.Security?.IsTor);
+Console.WriteLine(data?.Security?.IsThreat);
 
-if (data.UserAgent?.Browser != null)
-    Console.WriteLine(data.UserAgent.Browser.Name);
+Console.WriteLine(data?.UserAgent?.Browser?.Name);
 
 Console.WriteLine((await client.MeAsync()).Data?.Ip);
 
@@ -111,7 +117,7 @@ foreach (var row in await client.BulkAsync(new List<string> { "8.8.8.8", "1.1.1.
     Console.WriteLine($"{row.Data?.Ip} {(row.Success ? row.Data?.GeoLocation?.Country : row.Message)}");
 ```
 
-Optional `format` / `fields` / `CancellationToken` on `LookupAsync` and `MeAsync`. Dispose `IpWhoClient` when you own the `HttpClient`.
+Use `fields` with `LookupAsync` to request whole objects such as `geoLocation`. If the service returns CSV or XML, the SDK exposes the raw text in `Data.Ip`. A JSON response is decoded even when a different format was requested. `MeAsync` forwards `format` and `fields`, and the service may ignore them. All three methods accept a cancellation token. The supplied `HttpClient` sets the timeout and is disposed with the SDK client.
 
 ## API Reference
 
@@ -121,7 +127,7 @@ The key is sent as `Authorization: Bearer`. Default host `https://api.ipwho.org`
 
 ### Errors
 
-`NotFoundException` (404), `RateLimitException` (429), `IpWhoException` (`StatusCode`).
+`NotFoundException` (404) and `RateLimitException` (429) derive from `IpWhoException`, which exposes `StatusCode`. Structured API errors include the code and message when available. Unstructured HTTP failures use the status. Transport failures and cancellation follow `HttpClient` behavior.
 
 ## Type Definitions
 
@@ -144,7 +150,7 @@ public class GeoLocation {
 }
 ```
 
-Also `Timezone` (`TimeZone`, `Abbr`, `Offset`, `IsDst`, `Utc`, `CurrentTime`), `Flag`, `Currency` (`NamePlural`, …), `Connection` (`AsnNumber`, `AsnOrg`, `ConnectionType`, …), `Security` (`IsVpn`, `IsTor`, `IsThreat`), `UserAgent` (`Browser`, `Engine`, `OS`, `Device`, `CPU`).
+Also `Timezone` (`TimeZone`, `Abbr`, `Offset`, `IsDst`, `Utc`, `CurrentTime`), `Flag`, `Currency` (`NamePlural`, …), `Connection` (`AsnNumber`, `AsnOrg`, `ConnectionType`, …), `Security` (`IsVpn`, `IsTor`, `IsThreat`), `UserAgent` (`Browser`, `Engine`, `Os`, `Device`, `Cpu`).
 
 JSON names follow the live wire (`postal_Code`, `flag_Icon`, `isVpn`).
 
@@ -172,7 +178,7 @@ The live check is `examples/Smoke`.
 
 ### v1.0.0
 
-- `LookupAsync`, `MeAsync`, `BulkAsync` matching [api.ipwho.org](https://api.ipwho.org)
+- First NuGet release candidate with `LookupAsync`, `MeAsync`, flat and legacy nested bulk results, and Bearer authentication.
 
 ## License
 

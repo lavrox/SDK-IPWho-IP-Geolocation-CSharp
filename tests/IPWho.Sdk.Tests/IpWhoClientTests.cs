@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using IPWho;
@@ -24,6 +25,7 @@ namespace IPWho.Sdk.Tests
         {
             public HttpStatusCode Status = HttpStatusCode.OK;
             public string Body = Fixture("lookup");
+            public string MediaType = "application/json";
             public readonly List<(string Url, string? Authorization)> Requests = new();
 
             protected override Task<HttpResponseMessage> SendAsync(
@@ -32,7 +34,7 @@ namespace IPWho.Sdk.Tests
                 Requests.Add((request.RequestUri!.AbsoluteUri, request.Headers.Authorization?.ToString()));
                 return Task.FromResult(new HttpResponseMessage(Status)
                 {
-                    Content = new StringContent(Body, Encoding.UTF8, "application/json")
+                    Content = new StringContent(Body, Encoding.UTF8, MediaType)
                 });
             }
         }
@@ -127,18 +129,175 @@ namespace IPWho.Sdk.Tests
         }
 
         [Theory]
-        [InlineData(404, "{\"success\":false,\"message\":\"nope\"}", typeof(NotFoundException))]
-        [InlineData(429, "{\"error\":\"rate_limit_exceeded\"}", typeof(RateLimitException))]
-        [InlineData(401, "{\"error\":\"invalid_api_key\"}", typeof(IpWhoException))]
-        public async Task HttpErrorsThrow(int status, string body, Type expected)
+        [InlineData(404, "{\"success\":false,\"message\":\"nope\"}", typeof(NotFoundException), "nope")]
+        [InlineData(429, "{\"error\":\"burst_limit_exceeded\",\"message\":\"Retry shortly\"}",
+            typeof(RateLimitException), "burst_limit_exceeded: Retry shortly")]
+        [InlineData(401, "{\"error\":\"invalid_api_key\"}", typeof(IpWhoException), "invalid_api_key")]
+        public async Task HttpErrorsThrow(int status, string body, Type expected, string message)
         {
             _stub.Status = (HttpStatusCode)status;
             _stub.Body = body;
             var error = await Assert.ThrowsAsync(expected, () => _client.LookupAsync("8.8.8.8"));
             Assert.Equal(status, ((IpWhoException)error).StatusCode);
             Assert.DoesNotContain(Key, error.Message);
-            if (status == 401)
-                Assert.Equal("invalid_api_key", error.Message);
+            Assert.Equal(message, error.Message);
+        }
+
+        [Fact]
+        public async Task JsonResponsesAreDecodedWhenAnotherFormatWasRequested()
+        {
+            var me = await _client.MeAsync(format: "csv", fields: "timezone");
+            var lookup = await _client.LookupAsync("8.8.8.8", format: "JSON");
+
+            Assert.Equal("8.8.8.8", me.Data?.Ip);
+            Assert.Equal("America/Chicago", me.Data?.Timezone?.TimeZone);
+            Assert.Equal("8.8.8.8", lookup.Data?.Ip);
+            Assert.EndsWith("/me?format=csv&get=timezone", _stub.Requests[0].Url);
+        }
+
+        [Fact]
+        public async Task BulkPreservesMixedRowsAndDuplicateIpsInResponseOrder()
+        {
+            _stub.Body = """
+                {"success":true,"data":{"responseArray":[
+                    {"success":true,"ip":"192.0.2.2","currency":null,"geoLocation":{"country":"Canada"}},
+                    {"success":false,"ip":"192.0.2.1","message":"Quota reached","error":"daily_quota_exceeded"},
+                    {"success":true,"data":{"ip":"192.0.2.2","geoLocation":{"country":"United States"}}},
+                    {"success":false,"data":{"ip":"2001:db8::1"},"error":"reserved"}
+                ]}}
+                """;
+
+            var rows = await _client.BulkAsync(new List<string>
+                { "192.0.2.1", "192.0.2.2", "192.0.2.2", "2001:db8::1" });
+
+            Assert.Equal(new[] { "192.0.2.2", "192.0.2.1", "192.0.2.2", "2001:db8::1" },
+                rows.Select(row => row.Data?.Ip));
+            Assert.Equal(new[] { true, false, true, false }, rows.Select(row => row.Success));
+            Assert.Equal("Canada", rows[0].Data?.GeoLocation?.Country);
+            Assert.Null(rows[0].Data?.Currency);
+            Assert.Null(rows[1].Data?.GeoLocation);
+            Assert.Equal("Quota reached", rows[1].Message);
+            Assert.Equal("daily_quota_exceeded", rows[1].Error);
+            Assert.Equal("United States", rows[2].Data?.GeoLocation?.Country);
+            Assert.Equal("reserved", rows[3].Error);
+        }
+
+        [Fact]
+        public async Task BulkReadsCaseInsensitiveRowsAndIgnoresUnusedFlatFailureFields()
+        {
+            _stub.Body = """
+                {"success":true,"data":{"responseArray":[
+                    {"Success":false,"IP":"192.0.2.1","Message":"invalid","GeoLocation":"ignored"},
+                    {"Success":false,"Data":null,"Error":"reserved"},
+                    {"Success":true,"Data":{"IP":"192.0.2.4","Currency":null}}
+                ]}}
+                """;
+
+            var rows = await _client.BulkAsync(new List<string> { "192.0.2.1", "192.0.2.2", "192.0.2.4" });
+
+            Assert.Collection(rows,
+                flat =>
+                {
+                    Assert.False(flat.Success);
+                    Assert.Equal("192.0.2.1", flat.Data?.Ip);
+                    Assert.Null(flat.Data?.GeoLocation);
+                    Assert.Equal("invalid", flat.Message);
+                },
+                failedLegacy =>
+                {
+                    Assert.False(failedLegacy.Success);
+                    Assert.Null(failedLegacy.Data);
+                    Assert.Equal("reserved", failedLegacy.Error);
+                },
+                successfulLegacy =>
+                {
+                    Assert.True(successfulLegacy.Success);
+                    Assert.Equal("192.0.2.4", successfulLegacy.Data?.Ip);
+                    Assert.Null(successfulLegacy.Data?.Currency);
+                });
+        }
+
+        [Fact]
+        public async Task HttpOkEnvelopesKeepFailureDetails()
+        {
+            _stub.Body = """{"success":false,"error":"policy","message":"Denied"}""";
+
+            var me = await Assert.ThrowsAsync<IpWhoException>(() => _client.MeAsync(format: "xml"));
+            var bulk = await Assert.ThrowsAsync<IpWhoException>(
+                () => _client.BulkAsync(new List<string> { "192.0.2.1" }));
+
+            Assert.Equal(200, me.StatusCode);
+            Assert.Equal(200, bulk.StatusCode);
+            Assert.Equal("policy: Denied", me.Message);
+            Assert.Equal(me.Message, bulk.Message);
+        }
+
+        [Fact]
+        public async Task ServerEchoesAreRedactedFromExceptionAndBulkDiagnostics()
+        {
+            const string key = "sk.fixture+token";
+            using var client = new IpWhoClient(key, httpClient: _http);
+            var echo = $"{key} or {Uri.EscapeDataString(key)}";
+            var failedEnvelope = JsonSerializer.Serialize(new { success = false, error = "rejected", message = echo });
+
+            _stub.Status = HttpStatusCode.Forbidden;
+            _stub.Body = failedEnvelope;
+            var jsonError = await Assert.ThrowsAsync<IpWhoException>(() => client.LookupAsync("192.0.2.1"));
+            Assert.Equal("rejected: [REDACTED] or [REDACTED]", jsonError.Message);
+            Assert.Null(jsonError.InnerException);
+
+            _stub.Status = HttpStatusCode.BadGateway;
+            _stub.MediaType = "text/plain";
+            _stub.Body = echo;
+            var textError = await Assert.ThrowsAsync<IpWhoException>(() => client.LookupAsync("192.0.2.1"));
+            Assert.Equal("HTTP 502", textError.Message);
+
+            _stub.Status = HttpStatusCode.OK;
+            _stub.MediaType = "application/json";
+            _stub.Body = failedEnvelope;
+            var envelopeError = await Assert.ThrowsAsync<IpWhoException>(() => client.MeAsync());
+            Assert.Equal(jsonError.Message, envelopeError.Message);
+
+            _stub.Body = JsonSerializer.Serialize(new
+            {
+                success = true,
+                data = new
+                {
+                    responseArray = new[] { new { success = false, ip = "192.0.2.1", message = echo, error = key } }
+                }
+            });
+            var row = Assert.Single(await client.BulkAsync(new List<string> { "192.0.2.1" }));
+            Assert.False(row.Success);
+            Assert.Equal("[REDACTED] or [REDACTED]", row.Message);
+            Assert.Equal("[REDACTED]", row.Error);
+        }
+
+        [Fact]
+        public async Task MalformedSuccessResponsesReportSafeSdkErrors()
+        {
+            _stub.Body = """{"success":true,"data":{"ip":42}}""";
+            var lookup = await Assert.ThrowsAsync<IpWhoException>(() => _client.LookupAsync("192.0.2.1"));
+            Assert.Equal(200, lookup.StatusCode);
+            Assert.Equal("Invalid JSON response from IPWho", lookup.Message);
+            Assert.Null(lookup.InnerException);
+
+            var ips = new List<string> { "192.0.2.1" };
+            foreach (var rows in new[] { "{}", "[null]", "[1]" })
+            {
+                _stub.Body = """{"success":true,"data":{"responseArray":""" + rows + "}}";
+                var error = await Assert.ThrowsAsync<IpWhoException>(() => _client.BulkAsync(ips));
+                Assert.Equal(200, error.StatusCode);
+                Assert.Equal("Invalid JSON response from IPWho", error.Message);
+                Assert.Null(error.InnerException);
+            }
+
+            foreach (var data in new[] { "null", """{"responseArray":null}""", "{}" })
+            {
+                _stub.Body = """{"success":true,"data":""" + data + "}";
+                var error = await Assert.ThrowsAsync<IpWhoException>(() => _client.BulkAsync(ips));
+                Assert.Equal(200, error.StatusCode);
+                Assert.Equal("Bulk response data is null", error.Message);
+            }
         }
 
         [Fact]
