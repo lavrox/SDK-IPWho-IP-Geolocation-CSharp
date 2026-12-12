@@ -2,7 +2,7 @@
 
 [![NuGet](https://img.shields.io/nuget/v/IPWho.Sdk?style=flat-square)](https://www.nuget.org/packages/IPWho.Sdk) [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4.svg)](https://dotnet.microsoft.com/) [![license](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/lavrox/SDK-IPWho-IP-Geolocation-CSharp/blob/main/LICENSE)
 
-Official C# / .NET SDK for the [IPWho](https://www.ipwho.org) **IP geolocation API** — geoip lookup, IP location, IP to country / latitude / longitude, ASN/ISP, timezone, currency, flag, and proxy/VPN detection. Works as an IP lookup / ip-geolocation client for IPv4 and IPv6 (`LookupAsync`, `MeAsync`, `BulkAsync`).
+Official C# / .NET SDK for the [IPWho](https://www.ipwho.org) **IP geolocation API** — geoip lookup, IP location, IP to country / latitude / longitude, ASN/ISP, timezone, currency, flag, and basic VPN, Tor and threat-level signals. Works as an IP lookup / ip-geolocation client for IPv4 and IPv6 (`LookupAsync`, `MeAsync`, `BulkAsync`).
 
 - Product: [ipwho.org](https://www.ipwho.org)
 - API docs: [ipwho.org/docs](https://www.ipwho.org/docs)
